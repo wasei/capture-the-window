@@ -53,7 +53,7 @@ from PyQt6.QtCore import (Qt, QObject, QTimer, QRect, QPoint, QEvent,
 from PyQt6.QtGui import (QPixmap, QImage, QPainter, QPainterPath, QColor,
                          QPen, QFont, QFontMetrics, QClipboard, QCursor,
                          QGuiApplication, QRegion, QIcon, QImageReader,
-                         QDrag)
+                         QDrag, QPolygon)
 from PyQt6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton,
                              QScrollArea, QGridLayout, QVBoxLayout,
                              QHBoxLayout, QSlider, QMenu, QDialog,
@@ -182,6 +182,9 @@ class XInfo:
     def pointer(self):
         q = self.root.query_pointer()
         return q.root_x, q.root_y
+
+    def pointer_mask(self):
+        return self.root.query_pointer().mask
 
     def root_size(self):
         g = self.root.get_geometry()
@@ -411,6 +414,47 @@ def copy_to_clipboard(path):
     pm = QPixmap(path)
     if not pm.isNull():
         copy_pixmap_to_clipboard(pm)
+        return
+    # Not an image (a recording): copy as a file reference instead.
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(path)])
+    QGuiApplication.clipboard().setMimeData(mime)
+
+
+def make_click_through(xinfo, widget):
+    """Give a top-level window an empty X11 input shape so clicks pass
+    through it. WA_TransparentForMouseEvents alone does NOT do this
+    for top-level windows (verified on the target box: the input
+    rectangle stays full-size), which would block every click under
+    the record frame / cursor ring."""
+    try:
+        from Xlib.ext import shape as xshape
+        win = xinfo.d.create_resource_object(
+            "window", int(widget.winId()))
+        win.shape_rectangles(xshape.SO.Set, xshape.SK.Input, 0, 0, 0, [])
+        xinfo.d.flush()
+        rects = win.shape_get_rectangles(xshape.SK.Input).rectangles
+        print(f"click-through {type(widget).__name__}: "
+              f"input rects now {len(rects)}", flush=True)
+    except Exception as e:
+        print("click-through failed:", e, flush=True)
+
+
+def video_poster(path):
+    """First-frame JPEG for a recording, cached under ~/.cache."""
+    cache = os.path.expanduser("~/.cache/capture-the-window/thumbs")
+    out = os.path.join(
+        cache, os.path.splitext(os.path.basename(path))[0] + ".jpg")
+    if not os.path.exists(out):
+        try:
+            os.makedirs(cache, exist_ok=True)
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", path,
+                 "-frames:v", "1", "-vf", "scale=480:-2", out],
+                timeout=20)
+        except Exception:
+            pass
+    return out if os.path.exists(out) else path
 
 
 # ---------------------------------------------------------------- overlay
@@ -418,9 +462,10 @@ def copy_to_clipboard(path):
 class Overlay(QWidget):
     """Fullscreen freeze-frame: darkened shot + window/region highlight."""
 
-    def __init__(self, app, image, wins, monitors):
+    def __init__(self, app, image, wins, monitors, mode="capture"):
         super().__init__(None)
         self.app = app
+        self.mode = mode           # "capture" or "record"
         self.img = image                       # original, undarkened QImage
         self.pix = QPixmap.fromImage(image)
         # No pre-rendered dimmed copy (that was a second 100 MB pixmap):
@@ -535,13 +580,16 @@ class Overlay(QWidget):
         y = max(0, min(y, H - 1))
         w = max(1, min(w, W - x))
         h = max(1, min(h, H - y))
-        sub = self.img.copy(QRect(x, y, w, h))
         self._watchdog.stop()
         self.close()
         if self.app.overlay is self:
             self.app.overlay = None
         self.deleteLater()
-        self.app.save_capture(QPixmap.fromImage(sub))
+        if self.mode == "record":
+            self.app.record_area_chosen((x, y, w, h))
+        else:
+            sub = self.img.copy(QRect(x, y, w, h))
+            self.app.save_capture(QPixmap.fromImage(sub))
 
     # -- drawing
     def paintEvent(self, _ev):
@@ -569,7 +617,8 @@ class Overlay(QWidget):
             cr.fillRect(self.rect(), dim)
         if rect:
             x, y, w, h = rect
-            pen = QPen(ACCENT)
+            pen = QPen(QColor(232, 72, 72) if self.mode == "record"
+                       else ACCENT)
             pen.setWidth(3)
             cr.setPen(pen)
             cr.setBrush(Qt.BrushStyle.NoBrush)
@@ -779,6 +828,7 @@ class HistoryPopup(QWidget):
             "  min-width: 52px; min-height: 46px; padding: 2px 8px; }"
             "QPushButton:hover { background: #3a4048; }"
             "QPushButton:pressed { background: #2b2f36; }"
+            "QPushButton#recordBtn { color: #ff5a5a; }"
             "QScrollArea { background: transparent; border: none; }"
             "QScrollBar:vertical { background: transparent; width: 14px;"
             "  margin: 2px 1px 2px 0; }"
@@ -871,6 +921,11 @@ class HistoryPopup(QWidget):
         gear.setToolTip("設定")
         gear.clicked.connect(self.open_settings)
         tl.addWidget(gear)
+        rec_btn = QPushButton("●")
+        rec_btn.setObjectName("recordBtn")
+        rec_btn.setToolTip("録画（範囲を選んで録画します）")
+        rec_btn.clicked.connect(lambda: self.app.start_record_select())
+        tl.addWidget(rec_btn)
         tl.addStretch(1)
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setRange(THUMB_MIN, THUMB_MAX)
@@ -1147,7 +1202,8 @@ class HistoryPopup(QWidget):
         # Decode at thumbnail scale, never full size: the history can
         # hold ~100 preloaded captures, and full-size pixmaps of those
         # would cost gigabytes.
-        reader = QImageReader(path)
+        is_video = path.lower().endswith(".mp4")
+        reader = QImageReader(video_poster(path) if is_video else path)
         size = reader.size()
         if size.isValid() and size.width() > 0 and size.height() > 0:
             scale = max(eff_w / size.width(), eff_h / size.height())
@@ -1178,6 +1234,15 @@ class HistoryPopup(QWidget):
         path_clip.addRoundedRect(1, 1, eff_w - 2, eff_h - 2, 9, 9)
         p.setClipPath(path_clip)
         p.drawPixmap(0, 0, src)
+        if is_video:
+            # play badge so recordings read as videos in the grid
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0, 150))
+            p.drawEllipse(8, eff_h - 40, 32, 32)
+            p.setBrush(QColor(255, 255, 255, 235))
+            p.drawPolygon(QPolygon([QPoint(20, eff_h - 32),
+                                    QPoint(20, eff_h - 16),
+                                    QPoint(33, eff_h - 24)]))
         p.end()
         if len(self._cover_cache) > 400:
             self._cover_cache.clear()
@@ -1475,6 +1540,290 @@ class SettingsDialog(QDialog):
 
 # ---------------------------------------------------------------- app / daemon
 
+# ---------------------------------------------------------------- recording
+RECORD_AUDIO_CHOICES = [("none", "音声なし"), ("pc", "PCの音"),
+                        ("mic", "マイク"), ("both", "PC＋マイク")]
+
+
+class RecordFrame(QWidget):
+    """Red outline around the record area, drawn OUTSIDE the rect so the
+    border itself is not recorded. Mouse-transparent."""
+
+    def __init__(self, app, rect):
+        super().__init__(None)
+        self.app = app
+        x, y, w, h = rect
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint |
+                            Qt.WindowType.WindowStaysOnTopHint |
+                            Qt.WindowType.Tool)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents,
+                          True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setGeometry(x - 4, y - 4, w + 8, h + 8)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        make_click_through(self.app.x, self)
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        pen = QPen(QColor(232, 72, 72))
+        pen.setWidth(3)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(1, 1, self.width() - 3, self.height() - 3)
+        p.end()
+
+
+class RecordPanel(QWidget):
+    """Center panel shown after the area is chosen: big record button,
+    audio-source selector, cancel. Esc cancels."""
+
+    def __init__(self, app, rect):
+        super().__init__(None)
+        self.app = app
+        self.rect = rect
+        self.setWindowTitle("Capture the Window Record")
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint |
+                            Qt.WindowType.WindowStaysOnTopHint |
+                            Qt.WindowType.Tool)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(
+            "RecordPanel { background: rgba(30,32,38,235);"
+            "  border: 1px solid #4a4f57; border-radius: 16px; }"
+            "QLabel { color: #dde1e6; font-size: 17px; }"
+            "QPushButton { color: #dfe3e8; background: #2e3238;"
+            "  border: 1px solid #3d434b; border-radius: 8px;"
+            "  font-size: 16px; padding: 6px 12px; }"
+            "QPushButton:hover { background: #3a4048; }"
+            "QPushButton:checked { background: #37507a;"
+            "  border-color: #7ea6e8; }"
+            "QPushButton#bigRec { color: #ff5a5a; font-size: 54px;"
+            "  border-radius: 48px; min-width: 96px; min-height: 96px;"
+            "  padding: 0; }")
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 18, 22, 18)
+        root.setSpacing(12)
+        x, y, w, h = rect
+        title = QLabel(f"録画範囲 {w} × {h}")
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        root.addWidget(title)
+        big = QPushButton("●")
+        big.setObjectName("bigRec")
+        big.setToolTip("録画開始（3秒カウントダウン）")
+        big.clicked.connect(app.start_countdown)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(big)
+        row.addStretch(1)
+        root.addLayout(row)
+        audio_row = QHBoxLayout()
+        audio_row.setSpacing(6)
+        self._audio_btns = {}
+        group = QButtonGroup(self)
+        group.setExclusive(True)
+        current = app.config.get("record_audio", "pc")
+        for key, label in RECORD_AUDIO_CHOICES:
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setChecked(key == current)
+            b.clicked.connect(
+                lambda _c=False, k=key: app.set_record_audio(k))
+            group.addButton(b)
+            self._audio_btns[key] = b
+            audio_row.addWidget(b)
+        root.addLayout(audio_row)
+        cancel = QPushButton("キャンセル（Esc）")
+        cancel.clicked.connect(app.cancel_recording_setup)
+        root.addWidget(cancel)
+        self.adjustSize()
+        self.move(x + (w - self.width()) // 2,
+                  y + (h - self.height()) // 2)
+
+    def keyPressEvent(self, ev):
+        if ev.key() == Qt.Key.Key_Escape:
+            self.app.cancel_recording_setup()
+            ev.accept()
+            return
+        super().keyPressEvent(ev)
+
+
+class CountdownLabel(QWidget):
+    """Big 3-2-1 number centered in the record area. Mouse-transparent."""
+
+    def __init__(self, app, rect):
+        super().__init__(None)
+        self.app = app
+        self.number = 3
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint |
+                            Qt.WindowType.WindowStaysOnTopHint |
+                            Qt.WindowType.Tool)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents,
+                          True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        x, y, w, h = rect
+        size = 220
+        self.setGeometry(x + (w - size) // 2, y + (h - size) // 2,
+                         size, size)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        make_click_through(self.app.x, self)
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 150))
+        p.drawEllipse(10, 10, self.width() - 20, self.height() - 20)
+        font = QFont("Sans")
+        font.setPixelSize(130)
+        font.setBold(True)
+        p.setFont(font)
+        p.setPen(QColor(255, 255, 255))
+        p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
+                   str(self.number))
+        p.end()
+
+
+class CursorRing(QWidget):
+    """Highlight ring following the cursor during recording, with a
+    ripple on click. It is a real (mouse-transparent) window, so the
+    ring itself is part of the recorded picture."""
+
+    SIZE = 96
+
+    def __init__(self, app, rect):
+        super().__init__(None)
+        self.app = app
+        self.rect = rect
+        self._ripple_start = None
+        self._was_down = False
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint |
+                            Qt.WindowType.WindowStaysOnTopHint |
+                            Qt.WindowType.Tool)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents,
+                          True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.resize(self.SIZE, self.SIZE)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start(16)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        make_click_through(self.app.x, self)
+
+    def _tick(self):
+        pos = QCursor.pos()
+        x, y, w, h = self.rect
+        inside = x <= pos.x() < x + w and y <= pos.y() < y + h
+        try:
+            down = bool(self.app.x.pointer_mask() & 0x100)  # Button1
+        except Exception:
+            down = False
+        if down and not self._was_down and inside:
+            self._ripple_start = time.monotonic()
+        self._was_down = down
+        if not inside:
+            if self.isVisible():
+                self.hide()
+            return
+        self.move(pos.x() - self.SIZE // 2, pos.y() - self.SIZE // 2)
+        if not self.isVisible():
+            self.show()
+        self.update()
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        c = self.SIZE // 2
+        if self._ripple_start is not None:
+            t = (time.monotonic() - self._ripple_start) / 0.35
+            if t >= 1.0:
+                self._ripple_start = None
+            else:
+                r = 27 + 17 * t
+                pen = QPen(QColor(126, 166, 232, int(210 * (1 - t))))
+                pen.setWidth(3)
+                p.setPen(pen)
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(int(c - r), int(c - r),
+                              int(2 * r), int(2 * r))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(126, 166, 232, 42))
+        p.drawEllipse(c - 27, c - 27, 54, 54)
+        pen = QPen(QColor(126, 166, 232, 215))
+        pen.setWidth(3)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(c - 27, c - 27, 54, 54)
+        p.end()
+
+    def stop(self):
+        self._timer.stop()
+        self.close()
+        self.deleteLater()
+
+
+class StopBar(QWidget):
+    """Elapsed time + stop button, placed OUTSIDE the record area so it
+    is not recorded."""
+
+    def __init__(self, app, rect, monitor):
+        super().__init__(None)
+        self.app = app
+        self.setWindowTitle("Capture the Window Recording")
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint |
+                            Qt.WindowType.WindowStaysOnTopHint |
+                            Qt.WindowType.Tool)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet(
+            "StopBar { background: rgba(30,32,38,235);"
+            "  border: 1px solid #4a4f57; border-radius: 12px; }"
+            "QLabel { color: #dde1e6; font-size: 18px; }"
+            "QPushButton { color: #ff5a5a; background: #2e3238;"
+            "  border: 1px solid #3d434b; border-radius: 8px;"
+            "  font-size: 17px; padding: 5px 14px; }"
+            "QPushButton:hover { background: #3a4048; }")
+        row = QHBoxLayout(self)
+        row.setContentsMargins(14, 8, 14, 8)
+        row.setSpacing(12)
+        self.label = QLabel("● 0:00")
+        row.addWidget(self.label)
+        btn = QPushButton("■ 停止")
+        btn.clicked.connect(app.stop_recording)
+        row.addWidget(btn)
+        self.adjustSize()
+        x, y, w, h = rect
+        mx, my, mw, mh = monitor
+        bx = min(max(x + (w - self.width()) // 2, mx + 4),
+                 mx + mw - self.width() - 4)
+        by = y + h + 12
+        if by + self.height() > my + mh - 4:
+            by = y - self.height() - 12
+        if by < my + 4:      # area fills the monitor: overlap the edge
+            by = y + h - self.height() - 12
+        self.move(bx, by)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start(500)
+
+    def _tick(self):
+        secs = int(time.monotonic() - self.app._rec_started)
+        self.label.setText(f"● {secs // 60}:{secs % 60:02d}")
+        self.app.poll_recording()
+
+    def stop(self):
+        self._timer.stop()
+        self.close()
+        self.deleteLater()
+
+
+
 def _tray_icon():
     """Theme camera icon if the desktop has one, else a drawn fallback."""
     for name in ("camera-photo", "applets-screenshooter", "screenshot"):
@@ -1510,6 +1859,17 @@ class App(QObject):
         self.overlay = None
         self.history = self._load_recent_history()  # [path], newest first
         self.popup = HistoryPopup(self)
+        self._rec_rect = None
+        self._rec_panel = None
+        self._rec_frame = None
+        self._rec_countdown = None
+        self._rec_ring = None
+        self._rec_stopbar = None
+        self._rec_proc = None
+        self._rec_path = None
+        self._rec_started = 0.0
+        self._rec_stopping = False
+        self._encoder = None
         self.tray = None
         self._tray_menu = None
         self._setup_tray()
@@ -1535,6 +1895,10 @@ class App(QObject):
             self.capture_full_monitor()
         elif cmd == "toggle":
             self.toggle_popup()
+        elif cmd == "record":
+            self.start_record_select()
+        elif cmd == "stop":
+            self.stop_recording()
         elif cmd == "quit":
             QGuiApplication.quit()
 
@@ -1545,8 +1909,10 @@ class App(QObject):
         save_dir = self.config.get("save_dir") or SAVE_DIR
         try:
             names = [n for n in os.listdir(save_dir)
-                     if n.startswith("Screenshot_")
-                     and n.lower().endswith((".png", ".jpg"))]
+                     if (n.startswith("Screenshot_")
+                         and n.lower().endswith((".png", ".jpg")))
+                     or (n.startswith("Recording_")
+                         and n.lower().endswith(".mp4"))]
         except OSError:
             return []
         paths = [os.path.join(save_dir, n) for n in names]
@@ -1568,10 +1934,8 @@ class App(QObject):
         self.tray = QSystemTrayIcon(_tray_icon(), self)
         self.tray.setToolTip("Capture the Window")
         menu = QMenu()
-        menu.addAction("撮影", lambda: self.dispatch("capture"))
-        menu.addAction("一覧の表示／非表示", self.toggle_popup)
-        menu.addSeparator()
-        menu.addAction("終了", QGuiApplication.quit)
+        menu.aboutToShow.connect(lambda: self._refresh_tray_menu(menu))
+        self._refresh_tray_menu(menu)
         self._tray_menu = menu     # keep a reference; Qt does not own it
         self.tray.setContextMenu(menu)
         self.tray.activated.connect(self._tray_activated)
@@ -1597,6 +1961,230 @@ class App(QObject):
         p._hide_timer.stop()
         p.raise_()
         p.activateWindow()
+
+    def _refresh_tray_menu(self, menu):
+        menu.clear()
+        menu.addAction("撮影", lambda: self.dispatch("capture"))
+        if self._rec_proc is not None:
+            menu.addAction("録画を停止", self.stop_recording)
+        else:
+            menu.addAction("録画", lambda: self.dispatch("record"))
+        menu.addAction("一覧の表示／非表示", self.toggle_popup)
+        menu.addSeparator()
+        menu.addAction("終了", QGuiApplication.quit)
+
+    # -- recording --------------------------------------------------------------
+    def set_record_audio(self, key):
+        self.config["record_audio"] = key
+        save_config(self.config)
+
+    def start_record_select(self):
+        if self.overlay or self._rec_proc or self._rec_panel:
+            return
+        self.popup.hide()
+        time.sleep(0.08)
+        rects, self.primary = monitor_rects(self.x)
+        img = grab_screen(self.x, rects)
+        wins = self.x.windows()
+        self.overlay = Overlay(self, img, wins, rects, mode="record")
+        self.overlay.show()
+
+    def record_area_chosen(self, rect):
+        x, y, w, h = rect
+        w -= w % 2           # encoders want even dimensions
+        h -= h % 2
+        if w < 64 or h < 64:
+            print("record area too small", flush=True)
+            return
+        self._rec_rect = (x, y, w, h)
+        self._rec_frame = RecordFrame(self, self._rec_rect)
+        self._rec_frame.show()
+        self._rec_panel = RecordPanel(self, self._rec_rect)
+        self._rec_panel.show()
+        self._rec_panel.activateWindow()
+        self._rec_panel.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+
+    def cancel_recording_setup(self):
+        self._close_rec_ui()
+        self._rec_rect = None
+
+    def _close_rec_ui(self):
+        for attr in ("_rec_panel", "_rec_frame", "_rec_countdown",
+                     "_rec_ring", "_rec_stopbar"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                if attr in ("_rec_ring", "_rec_stopbar"):
+                    w.stop()
+                else:
+                    w.close()
+                    w.deleteLater()
+                setattr(self, attr, None)
+
+    def start_countdown(self):
+        if self._rec_panel is not None:
+            self._rec_panel.close()
+            self._rec_panel.deleteLater()
+            self._rec_panel = None
+        self._rec_countdown = CountdownLabel(self, self._rec_rect)
+        self._rec_countdown.show()
+        self._count = 3
+        QTimer.singleShot(1000, self._countdown_tick)
+
+    def _countdown_tick(self):
+        self._count -= 1
+        if self._count <= 0:
+            if self._rec_countdown is not None:
+                self._rec_countdown.close()
+                self._rec_countdown.deleteLater()
+                self._rec_countdown = None
+            self.begin_recording()
+            return
+        if self._rec_countdown is not None:
+            self._rec_countdown.number = self._count
+            self._rec_countdown.update()
+        QTimer.singleShot(1000, self._countdown_tick)
+
+    def _pulse_device(self, kind):
+        try:
+            out = subprocess.check_output(
+                ["pactl", f"get-default-{kind}"], text=True,
+                timeout=3).strip()
+            return out or None
+        except Exception:
+            return None
+
+    def _video_encoder(self):
+        if self._encoder is None:
+            self._encoder = "libx264"
+            try:
+                out = subprocess.check_output(
+                    ["ffmpeg", "-hide_banner", "-encoders"], text=True,
+                    timeout=5)
+                if "h264_nvenc" in out:
+                    self._encoder = "h264_nvenc"
+            except Exception:
+                pass
+        return self._encoder
+
+    def begin_recording(self):
+        x, y, w, h = self._rec_rect
+        save_dir = self.config.get("save_dir") or SAVE_DIR
+        os.makedirs(save_dir, exist_ok=True)
+        name = datetime.now().strftime("Recording_%Y-%m-%d_%H-%M-%S.mp4")
+        path = os.path.join(save_dir, name)
+        n = 1
+        while os.path.exists(path):
+            n += 1
+            path = os.path.join(
+                save_dir, name.replace(".mp4", f"_{n}.mp4"))
+        display = os.environ.get("DISPLAY", ":0").split("+")[0]
+        if "." not in display:
+            display += ".0"
+        cmd = ["ffmpeg", "-y",
+               "-f", "x11grab", "-framerate", "30",
+               "-video_size", f"{w}x{h}",
+               "-i", f"{display}+{x},{y}"]
+        audio = self.config.get("record_audio", "pc")
+        sources = []
+        if audio in ("pc", "both"):
+            sink = self._pulse_device("sink")
+            if sink:
+                sources.append(sink + ".monitor")
+        if audio in ("mic", "both"):
+            src = self._pulse_device("source")
+            if src and not src.endswith(".monitor"):
+                sources.append(src)
+        for dev in sources:
+            cmd += ["-f", "pulse", "-i", dev]
+        cmd += ["-map", "0:v"]
+        if len(sources) == 1:
+            cmd += ["-map", "1:a"]
+        elif len(sources) == 2:
+            cmd += ["-filter_complex",
+                    "[1:a][2:a]amix=inputs=2:duration=longest[a]",
+                    "-map", "[a]"]
+        if self._video_encoder() == "h264_nvenc":
+            cmd += ["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "23"]
+        else:
+            cmd += ["-c:v", "libx264", "-preset", "veryfast",
+                    "-crf", "20"]
+        cmd += ["-pix_fmt", "yuv420p", "-r", "30"]
+        if sources:
+            cmd += ["-c:a", "aac", "-b:a", "160k"]
+        cmd += ["-movflags", "+faststart", path]
+        log = open(os.path.join(APP_DIR, "record.log"), "ab")
+        try:
+            self._rec_proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=log,
+                stderr=subprocess.STDOUT)
+        except Exception as e:
+            print("recording failed to start:", e, flush=True)
+            self._close_rec_ui()
+            self._rec_rect = None
+            return
+        self._rec_path = path
+        self._rec_started = time.monotonic()
+        self._rec_stopping = False
+        print("recording started", path, "audio:", audio, flush=True)
+        rects, _primary = monitor_rects(self.x)
+        cx, cy = x + w // 2, y + h // 2
+        monitor = next((r for r in rects
+                        if r[0] <= cx < r[0] + r[2]
+                        and r[1] <= cy < r[1] + r[3]), self.primary)
+        self._rec_ring = CursorRing(self, self._rec_rect)
+        self._rec_stopbar = StopBar(self, self._rec_rect, monitor)
+        self._rec_stopbar.show()
+        # safety net: never record for more than two hours
+        token = self._rec_started
+        QTimer.singleShot(
+            2 * 3600 * 1000,
+            lambda: self._rec_started == token and self.stop_recording())
+
+    def poll_recording(self):
+        if self._rec_proc is not None and \
+                self._rec_proc.poll() is not None and \
+                not self._rec_stopping:
+            print("recording process exited early, rc =",
+                  self._rec_proc.returncode, flush=True)
+            self._finish_recording()
+
+    def stop_recording(self):
+        if self._rec_proc is None or self._rec_stopping:
+            return
+        self._rec_stopping = True
+        try:
+            self._rec_proc.stdin.write(b"q")
+            self._rec_proc.stdin.flush()
+        except Exception:
+            self._rec_proc.terminate()
+        deadline = time.monotonic() + 8
+        QTimer.singleShot(200, lambda: self._wait_rec_exit(deadline))
+
+    def _wait_rec_exit(self, deadline):
+        if self._rec_proc is None:
+            return
+        if self._rec_proc.poll() is not None:
+            self._finish_recording()
+        elif time.monotonic() > deadline:
+            self._rec_proc.kill()
+            self._finish_recording()
+        else:
+            QTimer.singleShot(200, lambda: self._wait_rec_exit(deadline))
+
+    def _finish_recording(self):
+        path = self._rec_path
+        self._rec_proc = None
+        self._rec_path = None
+        self._rec_rect = None
+        self._close_rec_ui()
+        if path and os.path.exists(path) and os.path.getsize(path) > 0:
+            video_poster(path)
+            self.history.insert(0, path)
+            del self.history[200:]
+            self.popup.refresh(self.history, self.primary)
+            print("saved", path, flush=True)
+        else:
+            print("recording produced no file", flush=True)
 
     # -- capture entry points -------------------------------------------------
     def start_capture(self):
@@ -1693,10 +2281,11 @@ class App(QObject):
             except Exception:
                 cmd = ""
             conn.close()
-            if cmd in ("capture", "full", "toggle") and \
+            if cmd in ("capture", "full", "toggle", "record") and \
                     self._source_changed():
                 self._reload_with(cmd)   # never returns
-            elif cmd in ("capture", "cancel", "full", "quit", "toggle"):
+            elif cmd in ("capture", "cancel", "full", "quit", "toggle",
+                         "record", "stop"):
                 self._bridge.command.emit(cmd)
 
 
@@ -1758,11 +2347,12 @@ def main():
         # A command that arrived while this daemon was being re-exec'd
         # (auto-reload) is handed over through the environment.
         pending = os.environ.pop("KAZUSNAP_PENDING_CMD", "")
-        if pending in ("capture", "full", "cancel", "toggle"):
+        if pending in ("capture", "full", "cancel", "toggle", "record"):
             QTimer.singleShot(100, lambda c=pending: app.dispatch(c))
         sys.exit(qtapp.exec())
     cmd = sys.argv[1] if len(sys.argv) >= 2 else "capture"
-    if cmd in ("capture", "full", "quit", "cancel", "toggle"):
+    if cmd in ("capture", "full", "quit", "cancel", "toggle",
+               "record", "stop"):
         if not ensure_daemon():
             print("daemon failed to start", file=sys.stderr)
             sys.exit(1)
