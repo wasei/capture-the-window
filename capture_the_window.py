@@ -8,8 +8,9 @@ on release.
 Design:
 - Resident daemon (this file with `daemon`), autostarted, listens on a unix
   socket at ~/.local/share/capture-the-window/daemon.sock. The client
-  commands (`capture` / `full` / `cancel` / `quit`) just send one short
-  line.
+  commands (`capture` / `full` / `toggle` / `cancel` / `quit`) just send
+  one short line. A tray icon toggles the history popup pinned open
+  (no auto-hide) without capturing.
 - Raw pixels everywhere: Qt high-DPI scaling is disabled below (env vars
   are set before QApplication is created), so every coordinate in this
   file is a raw framebuffer pixel of the X root.
@@ -48,15 +49,17 @@ except Exception:  # pragma: no cover - RandR is expected on this setup
     xrandr = None
 
 from PyQt6.QtCore import (Qt, QObject, QTimer, QRect, QPoint, QEvent,
-                          pyqtSignal)
+                          QSize, QMimeData, QUrl, pyqtSignal)
 from PyQt6.QtGui import (QPixmap, QImage, QPainter, QPainterPath, QColor,
                          QPen, QFont, QFontMetrics, QClipboard, QCursor,
-                         QGuiApplication, QRegion)
+                         QGuiApplication, QRegion, QIcon, QImageReader,
+                         QDrag)
 from PyQt6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton,
                              QScrollArea, QGridLayout, QVBoxLayout,
                              QHBoxLayout, QSlider, QMenu, QDialog,
                              QLineEdit, QRadioButton, QSpinBox,
-                             QDialogButtonBox, QFileDialog, QButtonGroup)
+                             QDialogButtonBox, QFileDialog, QButtonGroup,
+                             QSystemTrayIcon)
 
 try:
     # Qt6 ignores this attribute (scaling is env-controlled there), but set
@@ -659,7 +662,23 @@ class ThumbWidget(QWidget):
             "ThumbWidget:hover { border: 1px solid #7ea6e8; }")
         self.setToolTip(os.path.basename(path) +
                         "\nクリック: 再コピー / ダブルクリック: 開く"
+                        "\nCtrl+クリック: 選択 / Shift+クリック: 範囲選択"
+                        "\nドラッグ: ファイルを渡す（選択中はまとめて）"
                         "\n右クリック: メニュー / Ctrl+ホイール: サムネイルサイズ")
+        self._press_pos = None
+        self._drag_candidate = False
+
+    def set_selected(self, selected):
+        if selected:
+            self.setStyleSheet(
+                "ThumbWidget { border: 3px solid #7ea6e8;"
+                "  border-radius: 10px; background: #2a3444; }"
+                "ThumbWidget:hover { border: 3px solid #a8c4f0; }")
+        else:
+            self.setStyleSheet(
+                "ThumbWidget { border: 1px solid #454a52;"
+                "  border-radius: 10px; background: #17181b; }"
+                "ThumbWidget:hover { border: 1px solid #7ea6e8; }")
 
     def mousePressEvent(self, ev):
         self._popup.poke()
@@ -667,8 +686,37 @@ class ThumbWidget(QWidget):
             self._popup.show_menu(self.path, ev.globalPosition().toPoint())
             ev.accept()
         elif ev.button() == Qt.MouseButton.LeftButton:
+            self._press_pos = ev.position().toPoint()
+            mods = ev.modifiers()
+            if mods & Qt.KeyboardModifier.ControlModifier:
+                self._popup.toggle_select(self.path)
+                self._drag_candidate = False
+            elif mods & Qt.KeyboardModifier.ShiftModifier:
+                self._popup.range_select(self.path)
+                self._drag_candidate = False
+            else:
+                # Plain click copies on release, so that a drag starting
+                # here does not also copy.
+                self._drag_candidate = True
+            ev.accept()
+
+    def mouseMoveEvent(self, ev):
+        if self._drag_candidate and \
+                ev.buttons() & Qt.MouseButton.LeftButton and \
+                (ev.position().toPoint() - self._press_pos
+                 ).manhattanLength() > 10:
+            self._drag_candidate = False
+            self._popup.start_drag(self.path)
+        super().mouseMoveEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton and \
+                self._drag_candidate:
+            self._drag_candidate = False
+            self._popup.select_only(self.path)
             copy_to_clipboard(self.path)
             ev.accept()
+        super().mouseReleaseEvent(ev)
 
     def mouseDoubleClickEvent(self, ev):
         self._popup.poke()
@@ -707,10 +755,15 @@ class HistoryPopup(QWidget):
         self.items = []            # [path], newest first
         self.primary = None
         self._settings_open = False
+        self._pinned = False       # shown from the tray: never auto-hide
+        self._selected = set()     # paths selected for drag/delete
+        self._anchor = None        # range-select anchor path
+        self._dragging = False     # a file drag is in progress
         self._last_poke = 0.0
         self._cols = 0
-        self._full_cache = {}      # path -> QPixmap (original size)
         self._cover_cache = {}     # (path, w, h) -> QPixmap (cover-fit)
+        self._grid_gen = 0         # invalidates pending grid-build chunks
+        self._grid_pending = []    # [(index, path)] not yet built
         self.setWindowTitle("Capture the Window")
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint |
                             Qt.WindowType.WindowStaysOnTopHint |
@@ -889,6 +942,9 @@ class HistoryPopup(QWidget):
 
     # -- auto-hide: countdown from the LAST interaction ----------------------
     def arm_timer(self):
+        if self._pinned:
+            self._hide_timer.stop()
+            return
         secs = int(self.app.config.get("popup_seconds", POPUP_SECONDS))
         self._hide_timer.start(secs * 1000)
 
@@ -900,9 +956,13 @@ class HistoryPopup(QWidget):
                 self.arm_timer()
 
     def _hide(self):
+        if self._dragging:
+            self._hide_timer.start(500)  # never hide mid-drag
+            return
         if self._settings_open:
             self.arm_timer()  # never hide from under the settings dialog
             return
+        self._pinned = False
         self.hide()
 
     def _on_active_changed(self, win):
@@ -913,7 +973,7 @@ class HistoryPopup(QWidget):
         # it, as does the settings dialog. (Connected to
         # QApplication.focusWindowChanged in __init__; changeEvent
         # never sees WindowDeactivate on this stack.)
-        if self._settings_open:
+        if self._settings_open or self._pinned or self._dragging:
             return
         if win is not None and win is self.windowHandle():
             if self.isVisible():
@@ -930,6 +990,19 @@ class HistoryPopup(QWidget):
                 ev.modifiers() & Qt.KeyboardModifier.ControlModifier:
             self.adjust_thumb(ev.angleDelta().y())
             return True
+        if self.isVisible() and not self._settings_open and \
+                ev.type() == QEvent.Type.KeyPress and \
+                isinstance(watched, QWidget) and \
+                (watched is self or self.isAncestorOf(watched)):
+            if ev.key() == Qt.Key.Key_Delete and self._selected:
+                self.trash_selected()
+                return True
+            if ev.key() == Qt.Key.Key_Escape:
+                if self._selected:
+                    self.clear_selection()
+                else:
+                    self._hide()
+                return True
         if self.isVisible() and not self._settings_open and \
                 ev.type() in (QEvent.Type.MouseButtonPress,
                               QEvent.Type.MouseMove,
@@ -952,7 +1025,7 @@ class HistoryPopup(QWidget):
         self.items = list(items)
         self.primary = primary
         was_visible = self.isVisible()
-        self.title_label.setText(self.app.config.get("save_dir") or SAVE_DIR)
+        self._update_title()
         cur = int(self.app.config.get("thumb_w", THUMB_DEFAULT))
         self.slider.blockSignals(True)
         self.slider.setValue(cur)
@@ -968,6 +1041,99 @@ class HistoryPopup(QWidget):
             self.activateWindow()
         self.arm_timer()
 
+    # -- multi-select / drag & drop -------------------------------------------
+    def _update_title(self):
+        text = self.app.config.get("save_dir") or SAVE_DIR
+        if self._selected:
+            text += f"　（{len(self._selected)}枚選択中）"
+        self.title_label.setText(text)
+
+    def _selection_changed(self):
+        for i in range(self._grid.count()):
+            w = self._grid.itemAt(i).widget()
+            if isinstance(w, ThumbWidget):
+                w.set_selected(w.path in self._selected)
+        self._update_title()
+        print(f"selected: {len(self._selected)}", flush=True)
+
+    def select_only(self, path):
+        self._selected = {path}
+        self._anchor = path
+        self._selection_changed()
+
+    def toggle_select(self, path):
+        if path in self._selected:
+            self._selected.discard(path)
+        else:
+            self._selected.add(path)
+        self._anchor = path
+        self._selection_changed()
+
+    def range_select(self, path):
+        if self._anchor not in self.items or path not in self.items:
+            self.select_only(path)
+            return
+        a, b = self.items.index(self._anchor), self.items.index(path)
+        lo, hi = min(a, b), max(a, b)
+        self._selected = set(self.items[lo:hi + 1])
+        self._selection_changed()
+
+    def clear_selection(self):
+        self._selected.clear()
+        self._anchor = None
+        self._selection_changed()
+
+    def trash_selected(self):
+        paths = [p for p in self.items if p in self._selected]
+        for p in paths:
+            subprocess.run(["gio", "trash", p])
+        gone = set(paths)
+        self.app.history = [p for p in self.app.history if p not in gone]
+        self._cover_cache = {k: v for k, v in self._cover_cache.items()
+                             if k[0] not in gone}
+        self._selected.clear()
+        self._anchor = None
+        print(f"trashed: {len(paths)}", flush=True)
+        self.refresh(self.app.history, self.primary)
+
+    def start_drag(self, path):
+        """Drag files out of the popup (to a chat, a folder, ...).
+        Dragging a selected thumbnail drags the whole selection;
+        dragging an unselected one selects and drags just it."""
+        if path not in self._selected:
+            self.select_only(path)
+        paths = [p for p in self.items if p in self._selected
+                 and os.path.exists(p)]
+        if not paths:
+            return
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(p) for p in paths])
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        eff_w, eff_h, _cols = getattr(self, "_grid_cell", (229, 229, 1))
+        pm = self._cover_pixmap(paths[0], eff_w, eff_h)
+        drag.setPixmap(pm.scaled(140, 140,
+                                 Qt.AspectRatioMode.KeepAspectRatio,
+                                 Qt.TransformationMode.SmoothTransformation))
+        drag.setHotSpot(QPoint(24, 24))
+        self._dragging = True
+        self._hide_timer.stop()
+        try:
+            drag.exec(Qt.DropAction.CopyAction |
+                      Qt.DropAction.MoveAction)
+        finally:
+            self._dragging = False
+        # A move (e.g. into a folder) makes the originals vanish;
+        # drop those from history/selection.
+        missing = {p for p in paths if not os.path.exists(p)}
+        if missing:
+            self.app.history = [p for p in self.app.history
+                                if p not in missing]
+            self._selected -= missing
+            self.refresh(self.app.history, self.primary)
+        if self.isVisible():
+            self.arm_timer()
+
     def _cover_pixmap(self, path, eff_w, eff_h):
         """Cover-fit thumbnail, cached per (path, cell size).
 
@@ -978,18 +1144,27 @@ class HistoryPopup(QWidget):
         pm = self._cover_cache.get(key)
         if pm is not None:
             return pm
-        full = self._full_cache.get(path)
-        if full is None:
-            full = QPixmap(path)
-            self._full_cache[path] = full
-        if full.isNull():
+        # Decode at thumbnail scale, never full size: the history can
+        # hold ~100 preloaded captures, and full-size pixmaps of those
+        # would cost gigabytes.
+        reader = QImageReader(path)
+        size = reader.size()
+        if size.isValid() and size.width() > 0 and size.height() > 0:
+            scale = max(eff_w / size.width(), eff_h / size.height())
+            reader.setScaledSize(QSize(
+                max(1, round(size.width() * scale)),
+                max(1, round(size.height() * scale))))
+        img = reader.read()
+        if img.isNull():
             src = QPixmap(eff_w, eff_h)
             src.fill(QColor(23, 24, 26))
         else:
-            scaled = full.scaled(
-                eff_w, eff_h,
-                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                Qt.TransformationMode.SmoothTransformation)
+            scaled = QPixmap.fromImage(img)
+            if scaled.width() < eff_w or scaled.height() < eff_h:
+                scaled = scaled.scaled(
+                    eff_w, eff_h,
+                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation)
             x = max(0, (scaled.width() - eff_w) // 2)
             y = max(0, (scaled.height() - eff_h) // 2)
             src = scaled.copy(QRect(x, y, eff_w, eff_h))
@@ -1004,6 +1179,8 @@ class HistoryPopup(QWidget):
         p.setClipPath(path_clip)
         p.drawPixmap(0, 0, src)
         p.end()
+        if len(self._cover_cache) > 400:
+            self._cover_cache.clear()
         self._cover_cache[key] = pm
         return pm
 
@@ -1037,14 +1214,44 @@ class HistoryPopup(QWidget):
             eff_h = max(40, int(cell_h * vw / cell_w))
             eff_w = vw
         self._cols = cols
-        for i, path in enumerate(self.items):
-            pm = self._cover_pixmap(path, eff_w, eff_h)
-            cell = ThumbWidget(self, path, pm, eff_w, eff_h)
-            self._grid.addWidget(cell, i // cols, i % cols)
         rows = max(1, (len(self.items) + cols - 1) // cols)
         host_w = cols * eff_w + (cols - 1) * 8 + 16
         host_h = rows * eff_h + (rows - 1) * 8 + 12
         self._grid_host.setFixedSize(host_w, host_h)
+        # Build cells incrementally (first chunk now, the rest on a
+        # timer) so showing the popup never waits for ~100 thumbnail
+        # decodes. A generation counter drops stale chunks when a
+        # rebuild supersedes this one.
+        self._grid_gen += 1
+        gen = self._grid_gen
+        self._grid_pending = list(enumerate(self.items))
+        self._grid_cell = (eff_w, eff_h, cols)
+        self._build_grid_chunk(gen)
+
+    def _build_grid_chunk(self, gen):
+        if gen != self._grid_gen:
+            return
+        eff_w, eff_h, cols = self._grid_cell
+        deadline = time.monotonic() + 0.04
+        while self._grid_pending:
+            i, path = self._grid_pending.pop(0)
+            pm = self._cover_pixmap(path, eff_w, eff_h)
+            cell = ThumbWidget(self, path, pm, eff_w, eff_h)
+            if path in self._selected:
+                cell.set_selected(True)
+            self._grid.addWidget(cell, i // cols, i % cols)
+            if time.monotonic() >= deadline:
+                break
+        if self._grid_pending:
+            QTimer.singleShot(10, lambda: self._build_grid_chunk(gen))
+        else:
+            # Thumbnail decoding leaves a high-water heap; hand the
+            # freed pages back to the OS so the resident daemon stays lean.
+            try:
+                import ctypes
+                ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except Exception:
+                pass
         # QScrollArea pins the host to the left via its alignment when
         # the host is narrower than the viewport (AlignLeft set above).
 
@@ -1156,11 +1363,19 @@ class HistoryPopup(QWidget):
         def trash():
             subprocess.run(["gio", "trash", path])
             self.app.history = [p for p in self.app.history if p != path]
-            self._full_cache.pop(path, None)
+            self._selected.discard(path)
             self._cover_cache = {k: v for k, v in self._cover_cache.items()
                                  if k[0] != path}
             self.refresh(self.app.history, self.primary)
-        act("ゴミ箱へ", trash)
+        # One trash entry whose label follows the selection: bulk when
+        # the right-clicked thumbnail is part of a multi-selection,
+        # single otherwise. Two entries side by side read as a choice
+        # the user should not have to make.
+        if path in self._selected and len(self._selected) > 1:
+            act(f"選択した{len(self._selected)}枚をゴミ箱へ",
+                self.trash_selected)
+        else:
+            act("ゴミ箱へ", trash)
         menu.exec(global_pos)
 
     # -- settings ------------------------------------------------------------------
@@ -1260,6 +1475,28 @@ class SettingsDialog(QDialog):
 
 # ---------------------------------------------------------------- app / daemon
 
+def _tray_icon():
+    """Theme camera icon if the desktop has one, else a drawn fallback."""
+    for name in ("camera-photo", "applets-screenshooter", "screenshot"):
+        icon = QIcon.fromTheme(name)
+        if not icon.isNull():
+            return icon
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#dfe3e8"))
+    p.drawRoundedRect(4, 18, 56, 38, 6, 6)    # body
+    p.drawRoundedRect(22, 10, 20, 10, 3, 3)   # top bump
+    p.setBrush(QColor("#222429"))
+    p.drawEllipse(22, 24, 20, 20)             # lens
+    p.setBrush(QColor("#7ea6e8"))
+    p.drawEllipse(27, 29, 10, 10)
+    p.end()
+    return QIcon(pm)
+
+
 class _Bridge(QObject):
     """Marshals socket-thread commands onto the GUI thread."""
     command = pyqtSignal(str)
@@ -1271,8 +1508,11 @@ class App(QObject):
         self.config = load_config()
         self.x = XInfo()
         self.overlay = None
-        self.history = []          # [path], newest first
+        self.history = self._load_recent_history()  # [path], newest first
         self.popup = HistoryPopup(self)
+        self.tray = None
+        self._tray_menu = None
+        self._setup_tray()
         _rects, self.primary = monitor_rects(self.x)
         self._bridge = _Bridge()
         self._bridge.command.connect(self.dispatch)
@@ -1293,8 +1533,70 @@ class App(QObject):
             self.cancel_capture()
         elif cmd == "full":
             self.capture_full_monitor()
+        elif cmd == "toggle":
+            self.toggle_popup()
         elif cmd == "quit":
             QGuiApplication.quit()
+
+    def _load_recent_history(self, limit=100):
+        """Preload the newest existing captures from the save folder, so
+        the history list survives daemon restarts (it is otherwise
+        session-only). Paths only; thumbnails render on demand."""
+        save_dir = self.config.get("save_dir") or SAVE_DIR
+        try:
+            names = [n for n in os.listdir(save_dir)
+                     if n.startswith("Screenshot_")
+                     and n.lower().endswith((".png", ".jpg"))]
+        except OSError:
+            return []
+        paths = [os.path.join(save_dir, n) for n in names]
+        paths.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        paths = paths[:limit]
+        print(f"history preloaded: {len(paths)}", flush=True)
+        return paths
+
+    # -- tray icon ------------------------------------------------------------
+    def _setup_tray(self, attempt=0):
+        if self.tray is not None:
+            return
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            # At autostart the panel may not be up yet; retry for a minute.
+            if attempt < 12:
+                QTimer.singleShot(5000,
+                                  lambda: self._setup_tray(attempt + 1))
+            return
+        self.tray = QSystemTrayIcon(_tray_icon(), self)
+        self.tray.setToolTip("Capture the Window")
+        menu = QMenu()
+        menu.addAction("撮影", lambda: self.dispatch("capture"))
+        menu.addAction("一覧の表示／非表示", self.toggle_popup)
+        menu.addSeparator()
+        menu.addAction("終了", QGuiApplication.quit)
+        self._tray_menu = menu     # keep a reference; Qt does not own it
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(self._tray_activated)
+        self.tray.show()
+
+    def _tray_activated(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self.toggle_popup()
+
+    def toggle_popup(self):
+        """Tray click: show the history list pinned (no auto-hide), or
+        hide it if it is already pinned open. A popup that is merely
+        counting down after a capture becomes pinned instead of hiding."""
+        if self.overlay:
+            return
+        p = self.popup
+        if p.isVisible() and p._pinned:
+            p._pinned = False
+            p.hide()
+            return
+        p._pinned = True
+        p.refresh(self.history, self.primary)
+        p._hide_timer.stop()
+        p.raise_()
+        p.activateWindow()
 
     # -- capture entry points -------------------------------------------------
     def start_capture(self):
@@ -1345,6 +1647,7 @@ class App(QObject):
             pixmap.save(path, "PNG")
         copy_pixmap_to_clipboard(pixmap)
         self.history.insert(0, path)
+        del self.history[200:]
         self.popup.refresh(self.history, self.primary)
         print("saved", path, flush=True)
 
@@ -1390,9 +1693,10 @@ class App(QObject):
             except Exception:
                 cmd = ""
             conn.close()
-            if cmd in ("capture", "full") and self._source_changed():
+            if cmd in ("capture", "full", "toggle") and \
+                    self._source_changed():
                 self._reload_with(cmd)   # never returns
-            elif cmd in ("capture", "cancel", "full", "quit"):
+            elif cmd in ("capture", "cancel", "full", "quit", "toggle"):
                 self._bridge.command.emit(cmd)
 
 
@@ -1454,11 +1758,11 @@ def main():
         # A command that arrived while this daemon was being re-exec'd
         # (auto-reload) is handed over through the environment.
         pending = os.environ.pop("KAZUSNAP_PENDING_CMD", "")
-        if pending in ("capture", "full", "cancel"):
+        if pending in ("capture", "full", "cancel", "toggle"):
             QTimer.singleShot(100, lambda c=pending: app.dispatch(c))
         sys.exit(qtapp.exec())
     cmd = sys.argv[1] if len(sys.argv) >= 2 else "capture"
-    if cmd in ("capture", "full", "quit", "cancel"):
+    if cmd in ("capture", "full", "quit", "cancel", "toggle"):
         if not ensure_daemon():
             print("daemon failed to start", file=sys.stderr)
             sys.exit(1)
